@@ -1,0 +1,16 @@
+syntax = "proto3";
+import "geometry3d.proto";
+
+package autoquest.protos.oracledata;
+
+// Represents a single detected object
+message OracleObject {
+  int32 class_id = 1;
+  wpi.proto.ProtobufPose3d pose = 2;
+}
+
+// Contains a list of all objects detected in a single frame
+message ProtobufOracleObjectData {
+  repeated OracleObject objects = 1;
+  double timestamp = 2;
+}
