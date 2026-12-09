@@ -2,26 +2,31 @@
 
 **AutoQuest v2** implements the Python machine learning, simulation rollout filtering, ONNX export, and deterministic 30 FPS Protobuf/UDP streaming stack for our Vision-Language-Action (VLA) robot arm manipulation pipeline.
 
+![AutoQuest Unity Perception Simulation](docs/images/unity_perception_preview.jpg)
+*Unity 3D Perception tabletop environment generating domain-randomized RGB observations, object detections, and ground-truth 6-DoF pose logs.*
+
 > **Scope note:** Unity 3D scene simulation, Meta Quest passthrough capture, and ESP32 motor firmware are maintained separately. Everything in this repository runs end-to-end on a standard CPU (using synthetic Unity Perception logs, a lightweight VLA fallback policy, ONNX Runtime, and a built-in UDP loopback receiver) as well as on a single Colab T4 GPU with `lerobot/smolvla_base` + PEFT LoRA.
 
 ---
 
-## Architecture
+## Pipeline Flowchart
 
-```text
-Unity Perception Logs (RGB + JSON 6-DoF Poses + Text Prompt)
-   │
-   ▼  autoquest/data/unity_converter.py + splitter.py
-LeRobot Action-Chunk Dataset (chunk_size = 16, strict 90/10 episode_id split)
-   │
-   ▼  autoquest/policy/smolvla_lora.py (Colab T4 fp16 PEFT LoRA r=16, alpha=32 | CPU fallback)
-Predicted 6-DoF + Gripper Chunks (16 × 7)
-   │
-   ▼  autoquest/policy/rollout_filter.py (jerk, table/workspace bounds, grasp stability)
-Filtered Safe Trajectory
-   │
-   ▼  scripts/export_onnx.py ──▶ autoquest/control/udp_streamer.py (30 FPS / 33.33 ms)
-Protobuf ArmCommand Datagrams ──▶ ESP32 (or local --loopback receiver)
+```mermaid
+flowchart TD
+    A["Unity Perception Logs (RGB + 6-DoF JSON + Prompt)"] --> B["unity_converter.py (LeRobot Action Chunks = 16)"]
+    B --> C["splitter.py (Strict 90/10 episode_id Split, Zero Leakage)"]
+    C --> D{"Training Environment"}
+    D -- "Colab T4 GPU (fp16)" --> E["SmolVLA (lerobot/smolvla_base) + PEFT LoRA (r=16, alpha=32)"]
+    D -- "Local CPU (--dry-run)" --> F["LightweightVLAPolicy + LoRALinear Fallback"]
+    E --> G["export_onnx.py (ONNX Opset 17 + ORT Parity Check)"]
+    F --> G
+    G --> H["Candidate 6-DoF + Gripper Chunks (16 x 7)"]
+    H --> I["RolloutFilter (Jerk, Table/Workspace Bounds, Grasp Stability)"]
+    I -- "Valid / Smoothed Trajectory" --> J["ArmCommand Protobuf Serialization"]
+    I -- "Unsafe Rejection" --> K["smooth_and_clamp() Recovery / is_valid Flag"]
+    K --> J
+    J --> L["DeterministicUDPStreamer (30 FPS / 33.33 ms, P50/P95 Jitter)"]
+    L --> M["ESP32 Robot Arm Controller (or --loopback Receiver)"]
 ```
 
 ---
@@ -43,6 +48,9 @@ AutoQuest/
 │       ├── arm_command.proto     # Protobuf schema for 6-DoF + gripper + validity commands
 │       ├── arm_command_pb2.py    # Pure-Python descriptor-backed Protobuf module (no protoc CLI needed)
 │       └── udp_streamer.py       # 30 FPS UDP streamer with P50/P95 jitter telemetry & loopback receiver
+├── docs/
+│   └── images/
+│       └── unity_perception_preview.jpg
 ├── scripts/
 │   ├── generate_mock_unity_logs.py
 │   ├── convert_unity_episodes.py
@@ -51,9 +59,12 @@ AutoQuest/
 │   ├── eval_rollout_filter.py
 │   └── run_realtime_udp.py
 ├── tests/
-│   ├── test_splitter.py
+│   ├── conftest.py
+│   ├── test_pipeline_smoke.py
 │   ├── test_rollout_filter.py
+│   ├── test_splitter.py
 │   └── test_udp_proto.py
+├── pyproject.toml
 ├── requirements.txt
 └── README.md
 ```
@@ -94,7 +105,7 @@ For local CPU verification without downloading `lerobot` weights, `torch`, `onnx
 
 5. **Evaluate rollout filtering on held-out unseen scenes**:
    ```bash
-   python scripts/eval_rollout_filter.py --checkpoint checkpoints/smolvla_lora/policy.pt --num-scenes 16
+   python scripts/eval_rollout_filter.py --checkpoint checkpoints/smolvla_lora/policy.pt --data-dir data/processed --num-scenes 16
    ```
 
 6. **Run real-time ONNX + RolloutFilter + 30 FPS UDP loopback streaming**:
