@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from autoquest.config import DatasetConfig, LoRAConfig, RolloutFilterConfig
+from autoquest.data.unity_converter import _load_image_chw
 from autoquest.policy import RolloutFilter, SmolVLALoRAWrapper, build_policy, tokenize_prompt
 
 
@@ -30,8 +31,37 @@ class EvalMetrics:
     fps: float
 
 
-def _build_unseen_scenes(num_scenes: int, chunk_size: int, seed: int) -> list[dict]:
-    """Load held-out val records if available and synthesize unseen test scenes."""
+def _build_unseen_scenes(
+    num_scenes: int,
+    chunk_size: int,
+    seed: int,
+    data_dir: str | Path | None = None,
+) -> list[dict]:
+    """Load held-out val records if available, otherwise synthesize unseen test scenes."""
+    if data_dir is not None:
+        val_path = Path(data_dir) / "val.pt"
+        if val_path.exists():
+            val_records = torch.load(val_path, map_location="cpu", weights_only=False)
+            if val_records:
+                scenes_from_val: list[dict] = []
+                step = max(1, len(val_records) // max(1, num_scenes))
+                for rec in val_records[::step][:num_scenes]:
+                    if "observation.images.top" in rec:
+                        img = np.asarray(rec["observation.images.top"], dtype=np.float32)
+                    else:
+                        img_size = tuple(rec.get("image_size", (224, 224)))
+                        img = _load_image_chw(Path(rec["image_path"]), img_size)
+                    scenes_from_val.append(
+                        {
+                            "image": img,
+                            "state": np.asarray(rec["observation.state"], dtype=np.float32),
+                            "gt_chunk": np.asarray(rec["action"], dtype=np.float32),
+                            "prompt": str(rec["task"]),
+                        }
+                    )
+                if scenes_from_val:
+                    return scenes_from_val
+
     rng = np.random.default_rng(seed)
     scenes: list[dict] = []
     prompts = [
@@ -98,6 +128,7 @@ def run_evaluation(
     checkpoint_path: str | Path,
     num_scenes: int = 16,
     seed: int = 123,
+    data_dir: str | Path | None = "data/processed",
 ) -> list[EvalMetrics]:
     """Compare detection-only baseline, raw SmolVLA, and SmolVLA + RolloutFilter."""
     ckpt = Path(checkpoint_path)
@@ -109,7 +140,7 @@ def run_evaluation(
 
     rf = RolloutFilter(RolloutFilterConfig())
     rng = np.random.default_rng(seed)
-    scenes = _build_unseen_scenes(num_scenes, policy.dataset_cfg.action_chunk_size, seed)
+    scenes = _build_unseen_scenes(num_scenes, policy.dataset_cfg.action_chunk_size, seed, data_dir=data_dir)
     states = [s["state"] for s in scenes]
     gt_chunks = [s["gt_chunk"] for s in scenes]
 
@@ -175,11 +206,17 @@ def run_evaluation(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate rollout filtering on held-out unseen scenes.")
     parser.add_argument("--checkpoint", default="checkpoints/smolvla_lora/policy.pt", help="Policy checkpoint")
+    parser.add_argument("--data-dir", default="data/processed", help="Processed splits dir containing val.pt")
     parser.add_argument("--num-scenes", type=int, default=16, help="Number of unseen evaluation scenes")
     parser.add_argument("--seed", type=int, default=123, help="Evaluation RNG seed")
     args = parser.parse_args()
 
-    results = run_evaluation(checkpoint_path=args.checkpoint, num_scenes=args.num_scenes, seed=args.seed)
+    results = run_evaluation(
+        checkpoint_path=args.checkpoint,
+        num_scenes=args.num_scenes,
+        seed=args.seed,
+        data_dir=args.data_dir,
+    )
     print(f"{'Pipeline':<28} | {'Success (%)':>11} | {'Mean Jerk (m/s^3)':>17} | {'Violations (%)':>14} | {'FPS':>8}")
     print("-" * 88)
     for m in results:
